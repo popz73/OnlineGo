@@ -215,4 +215,128 @@ class ConditionalPlannerTest {
     val saved = open().playAll(a, b, c, d, e, f).draft
     assertTrue(open(saved, Variation(10, listOf(a, b, c)), shown = 13).foldedMoves.isEmpty())
   }
+
+  private fun openOnOwnTurn(explored: Variation? = null, shown: Int = 10) =
+    ConditionalPlanner.open(10, StoneType.BLACK, ConditionalMoveTree.EMPTY, explored, shown, startsWithOwnMove = true)
+
+  @Test
+  fun `on your turn the first move is yours and the plan follows it`() {
+    val start = openOnOwnTurn()
+    assertTrue(start.isBeforeOwnMove)
+    assertFalse(start.hasChanges)
+    val planner = start.playAll(a, b, c)
+    assertEquals(a, planner.ownMove)
+    assertEquals(listOf(listOf(b, c)), planner.lines)
+    assertEquals(Variation(10, listOf(a, b, c)), planner.variation)
+    assertFalse(planner.isReplyNext)
+  }
+
+  @Test
+  fun `stepping goes through your own move to the current position and back`() {
+    val planner = openOnOwnTurn().playAll(a, b, c)
+    val ownMove = planner.previous().previous()
+    assertEquals(listOf(a), ownMove.shownMoves)
+    assertEquals(setOf(b), ownMove.nextPlannedMoves)
+    val start = ownMove.previous()
+    assertTrue(start.isBeforeOwnMove)
+    assertFalse(start.canGoBack)
+    assertEquals(setOf(a), start.nextPlannedMoves)
+    assertEquals(start, start.previous())
+    assertEquals(planner, start.next().next().next())
+    assertEquals(listOf(a, b, c), start.showMove(listOf(b, c)).shownMoves)
+    assertEquals(start, planner.showCurrentPosition())
+  }
+
+  @Test
+  fun `changing your own move asks first only when a plan follows it`() {
+    assertEquals(d, openOnOwnTurn().play(a).previous().play(d).ownMove)
+    val planner = openOnOwnTurn().playAll(a, b, c).showCurrentPosition()
+    assertEquals(planner.next(), planner.play(a))
+    val asking = planner.play(d)
+    assertEquals(ReplyChange(a, d), asking.replyChange)
+    assertEquals(planner, asking.dismissReplyChange())
+    val changed = asking.confirmReplyChange()
+    assertEquals(listOf(d), changed.shownMoves)
+    assertTrue(changed.draft.isEmpty)
+    assertFalse(changed.isBlocked)
+  }
+
+  @Test
+  fun `removing your own move also removes the plan after it`() {
+    val asking = openOnOwnTurn().playAll(a, b, c).showMove(emptyList()).removeShownMove()
+    assertTrue(asking.confirmingRemoval)
+    val removed = asking.confirmRemoval()
+    assertNull(removed.ownMove)
+    assertFalse(removed.hasChanges)
+    assertTrue(removed.isBeforeOwnMove)
+    assertFalse(openOnOwnTurn().play(a).removeShownMove().hasChanges)
+  }
+
+  @Test
+  fun `there is nothing to remove before your own move`() {
+    val planner = openOnOwnTurn().playAll(a, b, c).showCurrentPosition()
+    assertEquals(planner, planner.removeShownMove())
+  }
+
+  private val movesBefore = List(10) { Cell(it, 18) }
+
+  @Test
+  fun `once your own move is played the rest becomes a normal plan`() {
+    val planner = openOnOwnTurn().playAll(a, b, c)
+    val played = planner.afterMoves(movesBefore + a)
+    assertEquals(open(shown = 11).copy(rootMoveNumber = 11).playAll(b, c), played)
+    assertEquals(true, played?.hasChanges)
+    assertEquals(played, played?.afterMoves(movesBefore + a))
+  }
+
+  @Test
+  fun `the plan is still waiting to be saved after your own move lands`() {
+    val saving = openOnOwnTurn().playAll(a, b, c).copy(saving = true)
+    assertEquals(saving, saving.afterMoves(movesBefore))
+    val played = saving.afterMoves(movesBefore + a)
+    assertEquals(true, played?.saving)
+    assertEquals(listOf(listOf(b, c)), played?.draft?.lines)
+    assertEquals(11, played?.rootMoveNumber)
+  }
+
+  @Test
+  fun `playing only your own move closes the planner quietly`() {
+    val saving = openOnOwnTurn().play(a).copy(saving = true)
+    assertNull(saving.afterMoves(movesBefore + a))
+    assertNull(saving.moveThatEndsPlan(movesBefore + a))
+    assertNull(saving.moveThatEndsPlan(movesBefore + a + b))
+  }
+
+  @Test
+  fun `an opponent who answers before the plan is saved ends it`() {
+    val saving = openOnOwnTurn().playAll(a, b, c).copy(saving = true)
+    assertNull(saving.afterMoves(movesBefore + a + b))
+    assertEquals(b, saving.moveThatEndsPlan(movesBefore + a + b))
+  }
+
+  @Test
+  fun `an opponent move ends a normal plan`() {
+    val planner = open().playAll(a, b)
+    assertEquals(planner, planner.afterMoves(movesBefore))
+    assertNull(planner.afterMoves(movesBefore + a))
+    assertEquals(a, planner.moveThatEndsPlan(movesBefore + a))
+  }
+
+  @Test
+  fun `playing a different move elsewhere closes the planner without blaming the opponent`() {
+    val planner = openOnOwnTurn().playAll(a, b, c)
+    assertNull(planner.afterMoves(movesBefore + d))
+    assertNull(planner.moveThatEndsPlan(movesBefore + d))
+  }
+
+  @Test
+  fun `an explored line on your turn starts with your own move`() {
+    val explored = Variation(10, listOf(a, b, c))
+    val planner = openOnOwnTurn(explored, shown = 12)
+    assertEquals(a, planner.ownMove)
+    assertEquals(listOf(listOf(b, c)), planner.lines)
+    assertEquals(listOf(a, b), planner.shownMoves)
+    assertTrue(openOnOwnTurn(explored, shown = 10).isBeforeOwnMove)
+    assertEquals(listOf(a), openOnOwnTurn(explored, shown = 11).shownMoves)
+  }
 }
