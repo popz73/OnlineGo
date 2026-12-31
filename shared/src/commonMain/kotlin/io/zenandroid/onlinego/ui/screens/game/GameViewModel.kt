@@ -35,6 +35,7 @@ import co.touchlab.kermit.Logger
 import io.zenandroid.onlinego.data.model.Cell
 import io.zenandroid.onlinego.data.model.ConditionalMoveTree
 import io.zenandroid.onlinego.data.model.ConditionalPlan
+import io.zenandroid.onlinego.data.model.ConditionalPlan.PlayedReply
 import io.zenandroid.onlinego.data.model.Mark
 import io.zenandroid.onlinego.data.model.Position
 import io.zenandroid.onlinego.data.model.StoneType
@@ -126,6 +127,7 @@ import io.zenandroid.onlinego.ui.screens.game.Button.PreviousDisabled
 import io.zenandroid.onlinego.ui.screens.game.Button.RejectStoneRemoval
 import io.zenandroid.onlinego.ui.screens.game.Button.Resign
 import io.zenandroid.onlinego.ui.screens.game.Button.PlayAndSavePlan
+import io.zenandroid.onlinego.ui.screens.game.ConditionalPlanner.GameUpdate
 import io.zenandroid.onlinego.ui.screens.game.Button.SavePlan
 import io.zenandroid.onlinego.ui.screens.game.Button.Undo
 import io.zenandroid.onlinego.ui.screens.game.Event.NavigateToGame
@@ -202,6 +204,7 @@ import kotlin.math.roundToInt
 private const val MAX_ATTEMPTS = 3
 private const val DELAY_BETWEEN_ATTEMPTS = 5000L
 private const val SAVE_PLAN_TIMEOUT = 10_000L
+private const val SERVER_REPLY_WINDOW = 1_500L
 private const val SPEED_CORRESPONDENCE = "correspondence"
 
 private const val OUTCOME_RESIGNATION = "Resignation"
@@ -261,6 +264,7 @@ class GameViewModel(
   private var conditionalPlan by mutableStateOf(ConditionalPlan())
   private var planner by mutableStateOf<ConditionalPlanner?>(null)
   private var plannerPosition by mutableStateOf<Position?>(null)
+  private var replyPlayedFromPlanner by mutableStateOf<PlayedReply?>(null)
   private var plannerClosedByMove by mutableStateOf<Cell?>(null)
 
   private var isInBackground = false
@@ -517,7 +521,8 @@ class GameViewModel(
       val blackScore = if (shownPosition == currentGamePosition.value) game?.blackScore
         ?: score.second else score.second
 
-      val conditionalReplyPlayed = conditionalPlan.replyWasPlayedIn(game?.moves.orEmpty())
+      val conditionalReplyPlayed = conditionalPlan.replyWasPlayedIn(game?.moves.orEmpty()) ||
+          replyPlayedFromPlanner?.isLastOf(game?.moves.orEmpty()) == true
       val whiteExtraStatus = calculateExtraStatus(
         game = game,
         playerToMove = whiteToMove,
@@ -735,16 +740,31 @@ class GameViewModel(
     candidateMove = null
   }
 
-  private fun updatePlannerForMoves(game: Game) {
+  private fun updatePlannerForMoves(game: Game, previousMoves: List<Cell>) {
     val current = planner ?: return
     val moves = game.moves.orEmpty()
-    val updated = current.afterMoves(moves).takeIf { game.phase == Phase.PLAY }
-    if (updated == null) {
-      returnToLivePosition()
-      plannerClosedByMove = current.moveThatEndsPlan(moves).takeIf { game.phase == Phase.PLAY }
-    } else if (updated != current) {
-      planner = updated
-      if (updated.saving) savePlan()
+    val isSameGameLine = game.phase == Phase.PLAY && moves.take(previousMoves.size) == previousMoves
+    val update = if (isSameGameLine) current.afterMoves(moves) else GameUpdate.Close(null)
+    when {
+      update is GameUpdate.Close -> {
+        returnToLivePosition()
+        plannerClosedByMove = update.opponentMove
+      }
+      update is GameUpdate.Continue && update.planner != current -> {
+        planner = update.planner
+        if (update.planner.saving) continueSavingPlan(update.planner, wasSentToServer = !current.startsWithOwnMove)
+      }
+    }
+  }
+
+  private fun continueSavingPlan(saving: ConditionalPlanner, wasSentToServer: Boolean) {
+    val reply = saving.ownMove ?: return savePlan()
+    viewModelScope.launch {
+      if (wasSentToServer) delay(SERVER_REPLY_WINDOW)
+      if (planner == saving) {
+        replyPlayedFromPlanner = PlayedReply(saving.rootMoveNumber + 1, reply)
+        submitMove(reply, saving.rootMoveNumber)
+      }
     }
   }
 
@@ -808,8 +828,9 @@ class GameViewModel(
       analysisShownMoveNumber = game.moves?.size ?: 0
       analyzeMode = game.phase == Phase.FINISHED
     }
+    val previousMoves = gameState?.moves.orEmpty()
     gameState = game
-    updatePlannerForMoves(game)
+    updatePlannerForMoves(game, previousMoves)
     checkPendingMove(game)
     if (game.phase == Phase.FINISHED && gameFinished == false && game.blackLost != game.whiteLost) { // Game just finished
       if (game.ranked == true && game.outcome != OUTCOME_CANCELLATION) {

@@ -4,10 +4,12 @@ import io.zenandroid.onlinego.data.model.Cell
 import io.zenandroid.onlinego.data.model.ConditionalMoveTree
 import io.zenandroid.onlinego.data.model.StoneType
 import io.zenandroid.onlinego.data.model.Variation
+import io.zenandroid.onlinego.ui.screens.game.ConditionalPlanner.GameUpdate
 import io.zenandroid.onlinego.ui.screens.game.ConditionalPlanner.ReplyChange
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -280,53 +282,138 @@ class ConditionalPlannerTest {
 
   private val movesBefore = List(10) { Cell(it, 18) }
 
+  private fun ConditionalPlanner.after(vararg moves: Cell) = afterMoves(movesBefore + moves)
+
+  private fun ConditionalPlanner.continuedAfter(vararg moves: Cell) =
+    assertIs<GameUpdate.Continue>(after(*moves)).planner
+
   @Test
   fun `once your own move is played the rest becomes a normal plan`() {
-    val planner = openOnOwnTurn().playAll(a, b, c)
-    val played = planner.afterMoves(movesBefore + a)
+    val played = openOnOwnTurn().playAll(a, b, c).continuedAfter(a)
     assertEquals(open(shown = 11).copy(rootMoveNumber = 11).playAll(b, c), played)
-    assertEquals(true, played?.hasChanges)
-    assertEquals(played, played?.afterMoves(movesBefore + a))
+    assertTrue(played.hasChanges)
+    assertEquals(played, played.continuedAfter(a))
   }
 
   @Test
   fun `the plan is still waiting to be saved after your own move lands`() {
     val saving = openOnOwnTurn().playAll(a, b, c).copy(saving = true)
-    assertEquals(saving, saving.afterMoves(movesBefore))
-    val played = saving.afterMoves(movesBefore + a)
-    assertEquals(true, played?.saving)
-    assertEquals(listOf(listOf(b, c)), played?.draft?.lines)
-    assertEquals(11, played?.rootMoveNumber)
+    assertEquals(saving, saving.continuedAfter())
+    val played = saving.continuedAfter(a)
+    assertTrue(played.saving)
+    assertEquals(listOf(listOf(b, c)), played.lines)
+    assertEquals(11, played.rootMoveNumber)
   }
 
   @Test
   fun `playing only your own move closes the planner quietly`() {
     val saving = openOnOwnTurn().play(a).copy(saving = true)
-    assertNull(saving.afterMoves(movesBefore + a))
-    assertNull(saving.moveThatEndsPlan(movesBefore + a))
-    assertNull(saving.moveThatEndsPlan(movesBefore + a + b))
+    assertEquals(GameUpdate.Close(null), saving.after(a))
+    assertEquals(GameUpdate.Close(null), saving.after(a, b))
   }
 
   @Test
-  fun `an opponent who answers before the plan is saved ends it`() {
+  fun `an instant answer from the plan makes your reply the next move to play`() {
+    val saving = openOnOwnTurn().playAll(a, b, c, d, e).copy(saving = true)
+    val answered = saving.continuedAfter(a, b)
+    assertEquals(saving.continuedAfter(a).continuedAfter(a, b), answered)
+    assertTrue(answered.saving)
+    assertTrue(answered.startsWithOwnMove)
+    assertEquals(c, answered.ownMove)
+    assertEquals(12, answered.rootMoveNumber)
+    assertEquals(listOf(listOf(d, e)), answered.lines)
+    val replied = answered.continuedAfter(a, b, c)
+    assertEquals(listOf(listOf(d, e)), replied.lines)
+    assertEquals(13, replied.rootMoveNumber)
+    assertFalse(replied.startsWithOwnMove)
+  }
+
+  @Test
+  fun `a plan played to its end closes the planner quietly`() {
     val saving = openOnOwnTurn().playAll(a, b, c).copy(saving = true)
-    assertNull(saving.afterMoves(movesBefore + a + b))
-    assertEquals(b, saving.moveThatEndsPlan(movesBefore + a + b))
+    assertEquals(GameUpdate.Close(null), saving.after(a, b, c))
+    assertEquals(GameUpdate.Close(null), saving.after(a, b, c, d))
   }
 
   @Test
-  fun `an opponent move ends a normal plan`() {
-    val planner = open().playAll(a, b)
-    assertEquals(planner, planner.afterMoves(movesBefore))
-    assertNull(planner.afterMoves(movesBefore + a))
-    assertEquals(a, planner.moveThatEndsPlan(movesBefore + a))
+  fun `an instant answer without a planned reply leaves the turn to you`() {
+    val saving = openOnOwnTurn().playAll(a, b).copy(saving = true)
+    assertEquals(GameUpdate.Close(null), saving.after(a, b))
+  }
+
+  @Test
+  fun `an answer outside the plan ends it`() {
+    val saving = openOnOwnTurn().playAll(a, b, c, d, e).copy(saving = true)
+    assertEquals(GameUpdate.Close(f), saving.after(a, f))
+    assertEquals(GameUpdate.Close(f), saving.after(a, b, c, f))
+    assertEquals(GameUpdate.Close(d), open().playAll(a, b).after(d))
   }
 
   @Test
   fun `playing a different move elsewhere closes the planner without blaming the opponent`() {
-    val planner = openOnOwnTurn().playAll(a, b, c)
-    assertNull(planner.afterMoves(movesBefore + d))
-    assertNull(planner.moveThatEndsPlan(movesBefore + d))
+    assertEquals(GameUpdate.Close(null), openOnOwnTurn().playAll(a, b, c).after(d))
+  }
+
+  @Test
+  fun `a draft survives an expected move with its reply ready but not played`() {
+    val draft = open().playAll(a, b, c, d).showMove(listOf(a, b)).play(e).showCurrentPosition()
+    val answered = draft.continuedAfter(a)
+    assertFalse(answered.saving)
+    assertTrue(answered.isBeforeOwnMove)
+    assertEquals(b, answered.ownMove)
+    assertEquals(listOf(listOf(c, d), listOf(e)), answered.lines)
+    assertEquals(listOf(b, e), answered.next().next().shownMoves)
+  }
+
+  @Test
+  fun `a draft keeps showing the same position after an expected move`() {
+    val draft = open().playAll(a, b, c, d)
+    assertEquals(listOf(b, c, d), draft.continuedAfter(a).shownMoves)
+    assertEquals(listOf(b), draft.showMove(listOf(a, b)).continuedAfter(a).shownMoves)
+    assertEquals(emptyList(), draft.showMove(listOf(a)).continuedAfter(a).shownMoves)
+  }
+
+  @Test
+  fun `a saved plan the server is already playing has no changes afterwards`() {
+    val planner = open(open().playAll(a, b, c, d).draft)
+    assertFalse(planner.hasChanges)
+    val played = planner.continuedAfter(a, b)
+    assertEquals(listOf(listOf(c, d)), played.lines)
+    assertFalse(played.hasChanges)
+    assertTrue(planner.showMove(listOf(a, b, c, d)).play(e).continuedAfter(a, b).hasChanges)
+  }
+
+  @Test
+  fun `an edited reply loses to the one the server already played`() {
+    val edited = open(open().playAll(a, b).draft).showMove(listOf(a)).play(d)
+    assertEquals(GameUpdate.Close(a), edited.after(a, b))
+  }
+
+  @Test
+  fun `folds stay closed as the game moves along the plan`() {
+    val planner = open(open().playAll(a, b, c, d, e, f).draft)
+    assertEquals(setOf(listOf(c), listOf(c, d), listOf(c, d, e)), planner.continuedAfter(a).foldedMoves)
+  }
+
+  @Test
+  fun `saving plays out the whole plan against an opponent who always answers instantly`() {
+    val line = listOf(a, b, c, d, e, f)
+    var planner = openOnOwnTurn().playAll(*line.toTypedArray()).copy(saving = true)
+    val game = movesBefore.toMutableList()
+    val submitted = mutableListOf<Cell>()
+    while (true) {
+      planner.ownMove?.let {
+        submitted += it
+        game += it
+      }
+      line.getOrNull(game.size - movesBefore.size)?.let { game += it }
+      planner = when (val update = planner.afterMoves(game)) {
+        is GameUpdate.Continue -> update.planner
+        is GameUpdate.Close -> break
+      }
+    }
+    assertEquals(listOf(a, c, e), submitted)
+    assertEquals(movesBefore + line, game)
   }
 
   @Test
